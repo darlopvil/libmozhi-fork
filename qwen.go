@@ -15,8 +15,9 @@ import (
 
 // ============================================================================
 // QWEN ENGINE — Alibaba's Qwen through Groq. Groq rate-limits every model on
-// its own (qwen3.8-27b, nov 2026: 1,000 requests a day, 8,000 tokens a
-// minute), so this engine doesn't spend the Groq engine's quota. It uses the
+// its own (qwen3.8-27b: 1,000 requests a day in nov 2026, 100 a day and 10
+// a minute from 14-dec-2026), so this engine doesn't spend the Groq
+// engine's quota. Groq offers no other Qwen model to fall back on. It uses the
 // same Groq key and Groq's model list helpers (groqPickModel, groqModelGone
 // in groq.go); the chat call is its own, because Qwen needs its reasoning
 // turned off.
@@ -30,9 +31,11 @@ var qwenThink = regexp.MustCompile(`(?s)^\s*<think>.*?</think>`)
 func qwenChat(baseURL, key, prefs, systemPrompt, userText string) (string, error) {
 	var lastErr error
 	refreshed := false
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * time.Second)
+	var backoff time.Duration // after a 503 or a network error, not after a 429
+	for attempt := 0; attempt < groqModelCount(prefs)+2; attempt++ {
+		if backoff > 0 {
+			time.Sleep(backoff)
+			backoff = 0
 		}
 		model, err := groqPickModel(baseURL, key, prefs)
 		if err != nil {
@@ -59,6 +62,7 @@ func qwenChat(baseURL, key, prefs, systemPrompt, userText string) (string, error
 		res, err := groqHTTP.Do(req)
 		if err != nil {
 			lastErr = err
+			backoff = time.Duration(attempt+1) * time.Second
 			continue
 		}
 		out, readErr := io.ReadAll(res.Body)
@@ -67,8 +71,13 @@ func qwenChat(baseURL, key, prefs, systemPrompt, userText string) (string, error
 			lastErr = readErr
 			continue
 		}
-		if res.StatusCode == 503 || res.StatusCode == 429 {
+		if res.StatusCode == 429 {
+			lastErr = groqRateLimited(model, res, out)
+			continue
+		}
+		if res.StatusCode == 503 {
 			lastErr = errors.New("qwen (groq) api error: " + res.Status)
+			backoff = time.Duration(attempt+1) * time.Second
 			continue
 		}
 		if res.StatusCode != 200 || !gjson.ValidBytes(out) {

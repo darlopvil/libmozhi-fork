@@ -3,9 +3,12 @@ package libmozhi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,13 +21,16 @@ import (
 // Traducción + diccionario/paráfrasis (chat) + TTS (en/ar).
 // ============================================================================
 
-// groqChat: llamada al endpoint chat OpenAI-compatible de Groq, con reintentos 503/429.
+// groqChat: llamada al endpoint chat OpenAI-compatible de Groq. A 503 is
+// retried; a 429 moves on to the next model of the list (groqRateLimited).
 func groqChat(baseURL, key, prefs, systemPrompt, userText string, temperature float64) (string, error) {
 	var lastErr error
 	refreshed := false
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * time.Second)
+	var backoff time.Duration // after a 503 or a network error, not after a 429
+	for attempt := 0; attempt < groqModelCount(prefs)+2; attempt++ {
+		if backoff > 0 {
+			time.Sleep(backoff)
+			backoff = 0
 		}
 		model, err := groqPickModel(baseURL, key, prefs)
 		if err != nil {
@@ -51,6 +57,7 @@ func groqChat(baseURL, key, prefs, systemPrompt, userText string, temperature fl
 		res, err := groqHTTP.Do(req)
 		if err != nil {
 			lastErr = err
+			backoff = time.Duration(attempt+1) * time.Second
 			continue
 		}
 		out, readErr := io.ReadAll(res.Body)
@@ -59,8 +66,13 @@ func groqChat(baseURL, key, prefs, systemPrompt, userText string, temperature fl
 			lastErr = readErr
 			continue
 		}
-		if res.StatusCode == 503 || res.StatusCode == 429 {
+		if res.StatusCode == 429 {
+			lastErr = groqRateLimited(model, res, out)
+			continue
+		}
+		if res.StatusCode == 503 {
 			lastErr = errors.New("groq api error: " + res.Status)
+			backoff = time.Duration(attempt+1) * time.Second
 			continue
 		}
 		if res.StatusCode != 200 || !gjson.ValidBytes(out) {
@@ -229,8 +241,12 @@ func ttsGroq(lang string, text string) ([]byte, error) {
 	if err != nil {
 		return []byte(""), err
 	}
+	if res.StatusCode == 429 {
+		kind, wait := groqLimitInfo(res, data)
+		return []byte(""), fmt.Errorf("groq tts: %s hit its %s (try again in %s)", model, kind, wait)
+	}
 	if len(data) < 4 || string(data[0:4]) != "RIFF" {
-		return []byte(""), errors.New("groq tts: no audio returned")
+		return []byte(""), errors.New("groq tts: no audio returned (" + res.Status + ")")
 	}
 	return data, nil
 }
@@ -260,6 +276,7 @@ var groqCatalog struct {
 	fetched time.Time
 	tried   time.Time
 	gone    map[string]time.Time // id -> skipped until
+	why     map[string]string    // id -> why it is skipped
 }
 
 func groqFetchModels(baseURL, key string) (map[string]bool, error) {
@@ -308,19 +325,95 @@ func groqPickModel(baseURL, key, prefs string) (string, error) {
 			c.active, c.fetched = active, now
 		}
 	}
+	var skipped []string
 	for _, id := range strings.Split(prefs, ",") {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			continue
 		}
 		if until, ok := c.gone[id]; ok && now.Before(until) {
+			skipped = append(skipped, id+": "+c.why[id]+", until "+until.UTC().Format("15:04")+" UTC")
 			continue
 		}
 		if c.active == nil || c.active[id] {
 			return id, nil
 		}
+		skipped = append(skipped, id+": not offered by Groq")
 	}
-	return "", errors.New("groq: none of the configured models is available (" + prefs + ")")
+	return "", errors.New("groq: none of the configured models is available (" + strings.Join(skipped, "; ") + ")")
+}
+
+// groqModelCount is the number of models in prefs (the default list when
+// empty).
+func groqModelCount(prefs string) int {
+	if strings.TrimSpace(prefs) == "" {
+		prefs = groqDefaultModels
+	}
+	n := 0
+	for _, id := range strings.Split(prefs, ",") {
+		if strings.TrimSpace(id) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// groqSkip skips model until until, saying why.
+func groqSkip(model string, until time.Time, why string) {
+	c := &groqCatalog
+	c.Lock()
+	defer c.Unlock()
+	if c.gone == nil {
+		c.gone, c.why = map[string]time.Time{}, map[string]string{}
+	}
+	if c.why == nil {
+		c.why = map[string]string{}
+	}
+	c.gone[model], c.why[model] = until, why
+}
+
+// Groq's free tier limits every model on its own, per minute and per day
+// (from 14-dec-2026: 10 requests a minute and 100 a day). A 429 says which
+// limit was hit and when it frees up: "... on requests per day (RPD): Limit
+// 100, Used 100, Requested 1. Please try again in 14m24s". The message also
+// names the organization, so it is never passed on as is.
+var (
+	groqRetryIn  = regexp.MustCompile(`try again in ((?:[0-9.]+(?:ms|h|m|s))+)`)
+	groqLimitIDs = []struct{ tag, kind string }{
+		{"(RPD)", "requests-per-day limit"}, {"(RPM)", "requests-per-minute limit"},
+		{"(TPD)", "tokens-per-day limit"}, {"(TPM)", "tokens-per-minute limit"},
+		{"(ASH)", "audio-seconds-per-hour limit"}, {"(ASD)", "audio-seconds-per-day limit"},
+	}
+)
+
+// groqLimitInfo returns which limit a 429 hit and how long until it frees up
+// (the retry-after header, else the message; a minute when neither says).
+func groqLimitInfo(res *http.Response, body []byte) (kind string, wait time.Duration) {
+	msg := gjson.GetBytes(body, "error.message").String()
+	kind = "rate limit"
+	for _, l := range groqLimitIDs {
+		if strings.Contains(msg, l.tag) {
+			kind = l.kind
+		}
+	}
+	if s, err := strconv.ParseFloat(res.Header.Get("retry-after"), 64); err == nil && s > 0 {
+		wait = time.Duration(s * float64(time.Second))
+	} else if m := groqRetryIn.FindStringSubmatch(msg); m != nil {
+		wait, _ = time.ParseDuration(m[1])
+	}
+	if wait <= 0 {
+		wait = time.Minute
+	}
+	return kind, wait.Round(time.Second)
+}
+
+// groqRateLimited handles a 429 of a chat model: the model is skipped until
+// its limit frees up, so the next one of the list takes over (with the
+// 14-dec-2026 limits, gpt-oss-120b's 100 a day after gpt-oss-20b's).
+func groqRateLimited(model string, res *http.Response, body []byte) error {
+	kind, wait := groqLimitInfo(res, body)
+	groqSkip(model, time.Now().Add(wait), kind)
+	return fmt.Errorf("groq: %s hit its %s (try again in %s)", model, kind, wait)
 }
 
 // groqModelGone reports whether Groq rejected the model itself (decommissioned
@@ -330,13 +423,10 @@ func groqModelGone(model string, status int, body []byte) bool {
 	if status != 404 && code != "model_decommissioned" && code != "model_not_found" {
 		return false
 	}
+	groqSkip(model, time.Now().Add(groqGoneTTL), "retired")
 	c := &groqCatalog
 	c.Lock()
-	defer c.Unlock()
-	if c.gone == nil {
-		c.gone = map[string]time.Time{}
-	}
-	c.gone[model] = time.Now().Add(groqGoneTTL)
 	c.fetched = time.Time{}
+	c.Unlock()
 	return true
 }

@@ -182,9 +182,10 @@ func TTS(engine string, lang string, text string) ([]byte, error) {
 	data, err := tts(engine, lang, text)
 	// When TexTra can't read the text, Google does: when no slot is free
 	// (about 3 requests per 2 minutes, shared with its translations), and
-	// when TexTra fails or is down. A failure still counts against TexTra's
+	// when TexTra fails or is down. The same for Groq (100 a day per voice
+	// from 14-dec-2026). A failure still counts against the engine's
 	// health, so its monitor shows it.
-	if engine == "textra" && err != nil {
+	if (engine == "textra" || engine == "groq") && err != nil {
 		var limit textraLimitError
 		if !errors.As(err, &limit) {
 			recordHealth(engine, "tts", start, err)

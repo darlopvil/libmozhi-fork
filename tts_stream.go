@@ -161,9 +161,18 @@ func TTSStream(engine, lang, text string) (contentType string, write func(w io.W
 		}
 	}
 	synth := func(chunk string) ([]byte, error) {
-		if engine == "textra" {
+		switch engine {
+		case "textra":
 			start := time.Now()
 			audio, err := ttsTexTraRaw(lang, chunk) // slots already reserved
+			recordHealth(engine, "tts", start, err)
+			return audio, err
+		case "groq":
+			// Not through TTS(), whose Google fallback would get a chunk sized
+			// for Groq (600) instead of Google (200); the fallback below
+			// re-splits the text.
+			start := time.Now()
+			audio, err := tts(engine, lang, chunk)
 			recordHealth(engine, "tts", start, err)
 			return audio, err
 		}
@@ -171,9 +180,10 @@ func TTSStream(engine, lang, text string) (contentType string, write func(w io.W
 	}
 
 	first, err := synth(chunks[0])
-	if err != nil && engine == "textra" {
-		// TexTra failed or is down: nothing was sent yet, so Google reads
-		// all of it (synth already recorded the failure).
+	if err != nil && (engine == "textra" || engine == "groq") {
+		// TexTra or Groq failed, is down or out of quota: nothing was sent
+		// yet, so Google reads all of it (synth already recorded the
+		// failure).
 		engine = "google"
 		if lang == "zh" {
 			lang = "zh-CN"

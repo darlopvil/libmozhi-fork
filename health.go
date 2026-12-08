@@ -127,6 +127,7 @@ func recordHealth(engine, kind string, start time.Time, err error) {
 var (
 	healthSecretEnv = regexp.MustCompile(`^MOZHI_\w*(KEY|SECRET|TOKEN|LOGIN|EMAIL|PASSWORD)\w*=`)
 	healthUserID    = regexp.MustCompile(`\buser_[A-Za-z0-9]{8,}`)
+	healthOrgID     = regexp.MustCompile(`\borg_[A-Za-z0-9]{8,}`)
 	healthIP        = regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b`)
 )
 
@@ -141,6 +142,7 @@ func healthScrub(msg string) string {
 		}
 	}
 	msg = healthUserID.ReplaceAllString(msg, "user_[redacted]")
+	msg = healthOrgID.ReplaceAllString(msg, "org_[redacted]")
 	msg = healthIP.ReplaceAllString(msg, "[ip]")
 	if utf8.RuneCountInString(msg) > 300 {
 		msg = string([]rune(msg)[:300]) + "…"
